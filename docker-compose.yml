@@ -1,0 +1,81 @@
+# The whole system on one machine: your laptop or a single EC2 instance.
+#
+#   docker compose up -d --build                     start everything
+#   docker compose --profile loadtest run --rm k6 run /scripts/throughput.js
+#
+# Only nginx (port 80) is reachable from outside. Redis, Prometheus and
+# Grafana are bound to 127.0.0.1; on EC2 reach them through an SSH tunnel.
+
+x-gateway: &gateway
+  build: .
+  image: gatekeeper:latest
+  environment:
+    REDIS_ADDR: redis:6379
+  volumes:
+    - ./config:/etc/gatekeeper:ro   # edit config/config.yaml to hot-reload
+  depends_on: [redis, users, orders]
+  restart: unless-stopped
+
+services:
+  nginx:
+    image: nginx:1.27-alpine
+    ports: ["80:80"]
+    volumes:
+      - ./deploy/nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+    # nginx resolves gateway addresses once, at startup, so restart it
+    # whenever a gateway is recreated (e.g. after a rebuild).
+    depends_on:
+      gateway1: { condition: service_started, restart: true }
+      gateway2: { condition: service_started, restart: true }
+    restart: unless-stopped
+
+  # Two gateway instances sharing limits through Redis. Add more to scale out.
+  gateway1: *gateway
+  gateway2: *gateway
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--save", "", "--appendonly", "no", "--maxmemory", "256mb", "--maxmemory-policy", "volatile-ttl"]
+    # Host port 6380 so it doesn't clash with another local Redis on 6379.
+    ports: ["127.0.0.1:6380:6379"]
+    restart: unless-stopped
+
+  # Stand-in backend services.
+  users:
+    image: gatekeeper:latest
+    entrypoint: ["/usr/local/bin/echo", "-name", "users"]
+    command: []
+  orders:
+    image: gatekeeper:latest
+    entrypoint: ["/usr/local/bin/echo", "-name", "orders"]
+    command: []
+
+  prometheus:
+    image: prom/prometheus:v3.1.0
+    volumes:
+      - ./deploy/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports: ["127.0.0.1:9090:9090"]
+    restart: unless-stopped
+
+  grafana:
+    image: grafana/grafana:11.4.0
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_PASSWORD:-admin}
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/gatekeeper.json
+    volumes:
+      - ./deploy/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./deploy/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    ports: ["127.0.0.1:3000:3000"]
+    depends_on: [prometheus]
+    restart: unless-stopped
+
+  # Load generator, only started on demand (see top of file).
+  k6:
+    image: grafana/k6:0.56.0
+    profiles: [loadtest]
+    volumes:
+      - ./loadtest:/scripts:ro
+    environment:
+      TARGET: http://nginx

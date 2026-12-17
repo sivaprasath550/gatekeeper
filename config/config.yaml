@@ -1,0 +1,85 @@
+# Gatekeeper configuration.
+# routes, api_keys and rules are hot-reloaded: edit and save this file and
+# running gateways pick up the change within ~2 seconds, no restart needed.
+
+listen: ":8080"        # public traffic
+admin_listen: ":9091"  # /metrics and /healthz; never expose publicly
+trust_forwarded_for: true  # we run behind nginx (or an AWS ALB)
+
+redis:
+  enabled: true
+  addrs: ["redis:6379"]  # overridden by REDIS_ADDR; several = Redis Cluster (untested)
+  # Hard deadline for one rate limit check. Generous because everything here
+  # shares one machine's CPU; with a dedicated Redis, 50ms is reasonable.
+  timeout: 250ms
+  pool_size: 200
+
+rate_limit:
+  failure_mode: local     # when Redis is down: local | open | closed
+  breaker_threshold: 5    # consecutive Redis errors before the breaker opens
+  breaker_min_outage: 500ms  # ...and for how long, with no success in between
+  breaker_cooldown: 5s    # how long to skip Redis before probing again
+
+routes:
+  - name: users
+    prefix: /users
+    upstream: http://users:9000
+  - name: orders
+    prefix: /orders
+    upstream: http://orders:9000
+
+# Demo keys only. In production these would live in a database or secrets store.
+api_keys:
+  demo-free-key: free
+  demo-premium-key: premium
+  loadtest-key: loadtest  # used by loadtest/throughput.js
+
+# Every matching rule is checked; the request is rejected if any rejects.
+rules:
+  # Brute-force protection on login, per client IP, whatever the tier.
+  - name: login-per-ip
+    match: { path_prefix: /users/login, methods: [POST] }
+    key: ip
+    algorithm: fixed_window
+    limit: 5
+    window: 1m
+
+  - name: anonymous
+    match: { tiers: [anonymous] }
+    key: ip
+    algorithm: sliding_log
+    limit: 20
+    window: 1m
+
+  # Free tier: 100/min on average, bursts of up to 20 at once.
+  - name: free-tier
+    match: { tiers: [free] }
+    key: api_key
+    algorithm: token_bucket
+    limit: 100
+    window: 1m
+    burst: 20
+
+  - name: premium-tier
+    match: { tiers: [premium] }
+    key: api_key
+    algorithm: sliding_window
+    limit: 100000
+    window: 1m
+
+  # Effectively unlimited, but still makes the full Redis round trip, so
+  # load tests measure the real cost of rate limiting.
+  - name: loadtest-tier
+    match: { tiers: [loadtest] }
+    key: api_key
+    algorithm: sliding_window
+    limit: 1000000000
+    window: 1m
+
+  # Global safety net protecting the orders service from total overload.
+  - name: orders-global
+    match: { path_prefix: /orders }
+    key: global
+    algorithm: sliding_window
+    limit: 50000
+    window: 1s
